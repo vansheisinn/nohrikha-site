@@ -14,7 +14,9 @@
   var sources = ['direct', 'google', 'yandex', 'bing', 'telegram', 'whatsapp', 'social', 'other'];
   var english = document.documentElement.lang === 'en';
   var showStats = location.pathname === '/contact.html' || location.pathname === '/en/contact.html';
+  var snapshotPath = '/contact-figures.json';
   var labels = english ? {
+    snapshot: 'Snapshot as of', zone: 'MSK', daily: 'Visitors that day',
     loading: 'Loading statistics…', unavailable: 'Statistics are temporarily unavailable.',
     retrying: 'Retrying…', refresh: 'Refresh statistics', raw: 'Open data directly (JSON)',
     stale: 'Refresh failed. Showing earlier figures.', expand: 'Expand for options.',
@@ -26,6 +28,7 @@
     empty: 'No data yet', direct: 'Direct / unknown', google: 'Google', yandex: 'Yandex',
     bing: 'Bing', telegram: 'Telegram', whatsapp: 'WhatsApp', social: 'Social networks', other: 'Other websites'
   } : {
+    snapshot: 'Сводка на', zone: 'МСК', daily: 'Посетителей за день',
     loading: 'Загрузка статистики…', unavailable: 'Статистика временно недоступна.',
     retrying: 'Повторная загрузка…', refresh: 'Обновить статистику', raw: 'Открыть данные напрямую (JSON)',
     stale: 'Не удалось обновить. Показаны прежние данные.', expand: 'Раскройте строку для повтора.',
@@ -42,6 +45,9 @@
   var figures;
   var refresh;
   var lastSummary = '';
+  var lastTotal = -1;
+  var lastDay = '';
+  var lastSnapshotTime = 0;
   var statsGeneration = 0;
 
   function source() {
@@ -69,12 +75,12 @@
     var controller = new AbortController();
     var timeout = setTimeout(function () { controller.abort(); }, timeoutMs || 10000);
     try {
-      var response = await fetch(endpoint + path, {
+      var response = await fetch(path === snapshotPath ? snapshotPath : endpoint + path, {
         method: body ? 'POST' : 'GET',
         headers: body ? { 'Content-Type': 'text/plain;charset=UTF-8' } : undefined,
         body: body ? JSON.stringify(body) : undefined,
         credentials: 'omit', referrerPolicy: 'no-referrer',
-        cache: path === '/stats' ? 'no-store' : 'default',
+        cache: path === '/stats' || path === snapshotPath ? 'no-store' : 'default',
         keepalive: Boolean(body), signal: controller.signal
       });
       if (!response.ok) return { error: 'HTTP ' + response.status, retry: response.status === 408 || response.status >= 500 };
@@ -120,11 +126,15 @@
     refresh.disabled = busy;
   }
 
-  function render(data) {
+  function render(data, snapshotTime) {
     if (!data || !date(data.day) || !data.today || !number(data.today.browsers) ||
       !number(data.totalViews) || !Array.isArray(data.days) || data.days.length !== 7 ||
       !data.days.every(function (row) { return row && date(row.date) && number(row.views) && number(row.browsers); }) ||
       !data.sources || !sources.every(function (name) { return number(data.sources[name]); })) return false;
+    // A cached response must not roll back a newer day or a larger total.
+    if (data.totalViews < lastTotal || data.day < lastDay) return false;
+    if (snapshotTime && data.day === lastDay && data.totalViews === lastTotal &&
+        (!lastSnapshotTime || snapshotTime <= lastSnapshotTime)) return false;
     var content = document.createDocumentFragment();
     var panel = element('div', undefined, content);
     panel.className = 'visitor-counter-panel';
@@ -157,9 +167,21 @@
     if (data.capped) element('p', labels.capped, content).className = 'visitor-counter-note';
     // Only replace complete figures. Leave the disclosure open and controls in place.
     figures.replaceChildren(content);
-    lastSummary = labels.today + ': ≈ ' + count(data.today.browsers) + ' · ' +
+    lastDay = data.day;
+    lastTotal = data.totalViews;
+    lastSnapshotTime = snapshotTime || 0;
+    widget.dataset.source = snapshotTime ? 'snapshot' : 'live';
+    var headingText = labels.today;
+    if (snapshotTime) {
+      var when = new Date(snapshotTime).toLocaleString(english ? 'en-GB' : 'ru-RU', {
+        timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', year: 'numeric',
+        hour: '2-digit', minute: '2-digit', hour12: false
+      });
+      headingText = labels.snapshot + ' ' + when + ' ' + labels.zone + ' · ' + labels.daily;
+    }
+    lastSummary = headingText + ': ≈ ' + count(data.today.browsers) + ' · ' +
       labels.total + ': ' + count(data.totalViews);
-    renderStatus('', false);
+    renderStatus('', Boolean(snapshotTime));
     return true;
   }
 
@@ -168,16 +190,34 @@
     if (!widget) return;
     var generation = ++statsGeneration;
     renderStatus(labels.loading, true);
+    // Read the copy on our own domain concurrently, even on the first visit.
+    // A late copy must never overwrite a completed live read.
+    var live = false;
+    var copy = request(snapshotPath, undefined, 8000).then(function (result) {
+      if (generation !== statsGeneration || live || !result.data) return;
+      var asOf = result.data.asOf;
+      var time = typeof asOf === 'string' && Date.parse(asOf);
+      if (!time || !Number.isFinite(time)) return;
+      render(result.data.data, time);
+    });
     // Only the read is safe to repeat. A restored page supersedes any old read.
     for (var attempt = 0; attempt < 2; attempt++) {
       var result = await request('/stats', undefined, attempt ? 15000 : 10000);
-      if (generation !== statsGeneration || render(result.data)) return;
+      if (generation !== statsGeneration) return;
+      live = render(result.data);
+      if (live) return;
       if (attempt || result.retry === false) {
+        await copy;
+        if (generation !== statsGeneration) return;
+        if (lastSnapshotTime) {
+          renderStatus('', false);
+          return;
+        }
         var message = lastSummary ? labels.stale : labels.unavailable;
         renderStatus(message + ' ' + (result.error || labels.invalid) + (widget.open ? '' : ' ' + labels.expand), false);
         return;
       }
-      renderStatus(labels.retrying, true);
+      if (!lastSnapshotTime) renderStatus(labels.retrying, true);
       await new Promise(function (resolve) { setTimeout(resolve, 800); });
       if (generation !== statsGeneration) return;
     }

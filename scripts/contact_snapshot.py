@@ -15,7 +15,10 @@ MOSCOW = ZoneInfo('Europe/Moscow')
 
 
 def read(url):
-    req = urllib.request.Request(url, headers={'Accept': 'application/json', 'Cache-Control': 'no-cache'})
+    req = urllib.request.Request(url, headers={
+        'User-Agent': 'Nohrikha Contact Figures/1.0 (+https://nohrikha.com/)',
+        'Accept': 'application/json', 'Cache-Control': 'no-cache',
+    })
     with urllib.request.urlopen(req, timeout=20) as res:
         if res.status != 200 or res.url != url or res.headers.get_content_type() != 'application/json':
             raise ValueError('Unexpected response')
