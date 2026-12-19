@@ -34,7 +34,7 @@
   .innerhead .contact-title{font-size:clamp(36px,13vw,62px);overflow-wrap:normal;word-break:normal;hyphens:none}
 }
 
-/* Own aggregate counter: shown only after the configured server responds. */
+/* Contact statistics and read-only controls blend into the footer until selected. */
 .visitor-counter{flex-basis:100%;min-width:0;padding-top:18px;font-size:15px;color:var(--footer-bg)}
 .visitor-counter summary{cursor:pointer;color:inherit;line-height:1.7;overflow-wrap:normal;list-style:none}
 .visitor-counter summary::-webkit-details-marker{display:none}
@@ -47,6 +47,8 @@
 .visitor-counter thead th{font-weight:600}
 .visitor-counter ul{list-style:none;margin:0;padding:0;line-height:2}
 .visitor-counter-note{font-size:13px;margin:18px 0 0;color:inherit}
+.visitor-counter-actions{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:14px;font-size:14px}
+.visitor-counter-actions button,.footer .visitor-counter-actions a{color:inherit;background:none;border:0;padding:4px 0;line-height:1.5;text-decoration:underline;text-underline-offset:3px}
 @media(max-width:700px){.visitor-counter-panel{grid-template-columns:minmax(0,1fr);gap:24px}.visitor-counter summary{font-size:14px}}
 
 /* Authorized play: retain source line breaks and spacing in the archive typeface. */
