@@ -16,6 +16,9 @@
   var showStats = location.pathname === '/contact.html' || location.pathname === '/en/contact.html';
   var labels = english ? {
     loading: 'Loading statistics…', unavailable: 'Statistics are temporarily unavailable.',
+    retrying: 'Retrying…', refresh: 'Refresh statistics', raw: 'Open data directly (JSON)',
+    stale: 'Refresh failed. Showing earlier figures.', expand: 'Expand for options.',
+    timeout: 'Request timed out.', network: 'No response received.', invalid: 'Unexpected response.',
     today: 'Visitors today', total: 'Total page views', days: 'Last 7 days',
     sources: 'Sources · last 30 days', date: 'Date', visitors: 'Visitors', views: 'Views',
     note: 'Approximate figures since the counter was enabled.',
@@ -24,6 +27,9 @@
     bing: 'Bing', telegram: 'Telegram', whatsapp: 'WhatsApp', social: 'Social networks', other: 'Other websites'
   } : {
     loading: 'Загрузка статистики…', unavailable: 'Статистика временно недоступна.',
+    retrying: 'Повторная загрузка…', refresh: 'Обновить статистику', raw: 'Открыть данные напрямую (JSON)',
+    stale: 'Не удалось обновить. Показаны прежние данные.', expand: 'Раскройте строку для повтора.',
+    timeout: 'Истекло время ожидания.', network: 'Нет ответа от сервера.', invalid: 'Некорректный ответ.',
     today: 'Посетителей сегодня', total: 'Всего просмотров', days: 'Последние 7 дней',
     sources: 'Источники · последние 30 дней', date: 'Дата', visitors: 'Посетители', views: 'Просмотры',
     note: 'Приблизительные данные с момента подключения счётчика.',
@@ -33,6 +39,9 @@
   };
   var counted = false;
   var widget;
+  var figures;
+  var refresh;
+  var lastSummary = '';
   var statsGeneration = 0;
 
   function source() {
@@ -56,20 +65,24 @@
     return 'other';
   }
 
-  async function request(path, body) {
+  async function request(path, body, timeoutMs) {
     var controller = new AbortController();
-    var timeout = setTimeout(function () { controller.abort(); }, 10000);
+    var timeout = setTimeout(function () { controller.abort(); }, timeoutMs || 10000);
     try {
       var response = await fetch(endpoint + path, {
         method: body ? 'POST' : 'GET',
         headers: body ? { 'Content-Type': 'text/plain;charset=UTF-8' } : undefined,
         body: body ? JSON.stringify(body) : undefined,
         credentials: 'omit', referrerPolicy: 'no-referrer',
+        cache: path === '/stats' ? 'no-store' : 'default',
         keepalive: Boolean(body), signal: controller.signal
       });
-      if (!response.ok) return null;
-      return await response.json();
-    } catch (_) { return null; }
+      if (!response.ok) return { error: 'HTTP ' + response.status, retry: response.status === 408 || response.status >= 500 };
+      return { data: await response.json() };
+    } catch (error) {
+      return { error: controller.signal.aborted ? labels.timeout :
+        (error instanceof SyntaxError ? labels.invalid : labels.network), retry: true };
+    }
     finally { clearTimeout(timeout); }
   }
 
@@ -83,17 +96,28 @@
     return node;
   }
 
-  function renderStatus(message, busy) {
-    // Keep the last valid figures during a refresh; never replace them with zero.
-    if (widget && widget.querySelector('.visitor-counter-panel')) return;
+  function mountStats() {
     var footer = document.querySelector('.footerin');
     if (!footer) return;
-    if (!widget) {
-      widget = element('details', undefined, footer);
-      widget.className = 'visitor-counter';
-      element('summary', message, widget);
-    } else { widget.querySelector('summary').textContent = message; }
+    widget = element('details', undefined, footer);
+    widget.className = 'visitor-counter';
+    element('summary', undefined, widget).setAttribute('aria-live', 'polite');
+    figures = element('div', undefined, widget);
+    var actions = element('div', undefined, widget);
+    actions.className = 'visitor-counter-actions';
+    refresh = element('button', labels.refresh, actions);
+    refresh.type = 'button';
+    refresh.addEventListener('click', loadStats);
+    var raw = element('a', labels.raw, actions);
+    raw.href = endpoint + '/stats';
+    raw.target = '_blank';
+    raw.rel = 'noopener noreferrer nofollow';
+  }
+
+  function renderStatus(message, busy) {
+    widget.querySelector('summary').textContent = [lastSummary, message].filter(Boolean).join(' · ');
     widget.setAttribute('aria-busy', String(busy));
+    refresh.disabled = busy;
   }
 
   function render(data) {
@@ -101,17 +125,8 @@
       !number(data.totalViews) || !Array.isArray(data.days) || data.days.length !== 7 ||
       !data.days.every(function (row) { return row && date(row.date) && number(row.views) && number(row.browsers); }) ||
       !data.sources || !sources.every(function (name) { return number(data.sources[name]); })) return false;
-    var footer = document.querySelector('.footerin');
-    if (!footer) return false;
-    var wasOpen = Boolean(widget && widget.open);
-    if (widget) widget.remove();
-    widget = element('details', undefined, footer);
-    widget.className = 'visitor-counter';
-    widget.open = wasOpen;
-    widget.setAttribute('aria-busy', 'false');
-    element('summary', labels.today + ': ≈ ' + count(data.today.browsers) + ' · ' +
-      labels.total + ': ' + count(data.totalViews), widget);
-    var panel = element('div', undefined, widget);
+    var content = document.createDocumentFragment();
+    var panel = element('div', undefined, content);
     panel.className = 'visitor-counter-panel';
     var dates = element('div', undefined, panel);
     element('h2', labels.days, dates);
@@ -138,17 +153,34 @@
         if (data.sources[name]) element('li', labels[name] + ': ' + count(data.sources[name]), list);
       });
     if (!list.children.length) element('li', labels.empty, list);
-    element('p', labels.note, widget).className = 'visitor-counter-note';
-    if (data.capped) element('p', labels.capped, widget).className = 'visitor-counter-note';
+    element('p', labels.note, content).className = 'visitor-counter-note';
+    if (data.capped) element('p', labels.capped, content).className = 'visitor-counter-note';
+    // Only replace complete figures. Leave the disclosure open and controls in place.
+    figures.replaceChildren(content);
+    lastSummary = labels.today + ': ≈ ' + count(data.today.browsers) + ' · ' +
+      labels.total + ': ' + count(data.totalViews);
+    renderStatus('', false);
     return true;
   }
 
   async function loadStats() {
+    if (!widget) mountStats();
+    if (!widget) return;
     var generation = ++statsGeneration;
     renderStatus(labels.loading, true);
-    var data = await request('/stats');
-    if (generation !== statsGeneration) return;
-    if (!render(data)) renderStatus(labels.unavailable, false);
+    // Only the read is safe to repeat. A restored page supersedes any old read.
+    for (var attempt = 0; attempt < 2; attempt++) {
+      var result = await request('/stats', undefined, attempt ? 15000 : 10000);
+      if (generation !== statsGeneration || render(result.data)) return;
+      if (attempt || result.retry === false) {
+        var message = lastSummary ? labels.stale : labels.unavailable;
+        renderStatus(message + ' ' + (result.error || labels.invalid) + (widget.open ? '' : ' ' + labels.expand), false);
+        return;
+      }
+      renderStatus(labels.retrying, true);
+      await new Promise(function (resolve) { setTimeout(resolve, 800); });
+      if (generation !== statsGeneration) return;
+    }
   }
 
   async function record() {
@@ -157,7 +189,7 @@
     // Read-only statistics must not wait for a slow or failed write request.
     if (showStats) void loadStats();
     var visitorSource = source();
-    var challenge = await request('/challenge');
+    var challenge = (await request('/challenge')).data;
     if (challenge && date(challenge.day) && typeof challenge.token === 'string' && challenge.token.length < 300) {
       async function submit() {
         var first = false;

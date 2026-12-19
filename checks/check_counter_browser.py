@@ -20,6 +20,7 @@ class Mock:
         self.day = '2026-10-19'
         self.calls = []
         self.posts = []
+        self.reads = 0
         self.daily = {}
 
     def stats(self):
@@ -59,15 +60,28 @@ class Mock:
         assert not url.query and 'referer' not in request.headers
         assert request.headers.get('cookie') is None
         headers = {'Access-Control-Allow-Origin': SITE, 'Content-Type': 'application/json'}
+        if url.path == '/stats':
+            assert request.method == 'GET'
+            self.reads += 1
+            if self.mode == 'limited':
+                return await route.fulfill(status=429, headers=headers, body='{}')
+            if self.mode == 'first_503' and self.reads == 1:
+                return await route.fulfill(status=503, headers=headers, body='{}')
+            if self.mode == 'first_disconnect' and self.reads == 1:
+                return await route.abort('connectionreset')
+            if self.mode == 'first_bad_json' and self.reads == 1:
+                return await route.fulfill(headers=headers, body='<html>')
+            if self.mode == 'slow_read':
+                # Too late for the first attempt, within the second deadline.
+                await asyncio.sleep(10.3)
+                try:
+                    return await route.fulfill(headers=headers, body=json.dumps(self.stats()))
+                except Exception:
+                    if self.reads != 1:
+                        raise
+                    return  # First request has been aborted by the page.
         if self.mode == 'down':
             await route.fulfill(status=503, headers=headers, body='{}')
-            return
-        if self.mode == 'timeout':
-            await asyncio.sleep(10.2)
-            try:
-                await route.fulfill(status=503, headers=headers, body='{}')
-            except Exception:
-                pass  # Fetch timeout already aborted the intercepted request.
             return
         if self.mode == 'malformed':
             await route.fulfill(headers=headers, body='{"days":"<script>throw 1</script>"}')
@@ -168,7 +182,7 @@ async def main():
                 assert await page.evaluate('''() => {
                     const widget = document.querySelector('.visitor-counter');
                     const background = getComputedStyle(widget.closest('.footer')).backgroundColor;
-                    const texts = widget.querySelectorAll('summary,h2,th,td,li,p');
+                    const texts = widget.querySelectorAll('summary,h2,th,td,li,p,button,a');
                     return [...texts].every(node => getComputedStyle(node).color === background)
                         && getComputedStyle(widget).borderTopWidth === '0px'
                         && [...widget.querySelectorAll('th,td')].every(node => getComputedStyle(node).borderBottomWidth === '0px')
@@ -308,22 +322,66 @@ async def main():
         await context.close()
         print('PASS statistics load independently while collection is slow; only one write request')
 
-        for mode in ['down', 'timeout', 'malformed']:
+        for mode in ['first_503', 'first_disconnect', 'first_bad_json', 'slow_read']:
+            mock = Mock(mode=mode)
+            context = await context_for(browser, mock)
+            page = await context.new_page()
+            await page.goto(SITE + '/contact.html')
+            counter = page.locator('.visitor-counter')
+            await counter.locator('summary').click()
+            await counter.locator('.visitor-counter-panel').wait_for(timeout=27000 if mode == 'slow_read' else 5000)
+            assert await counter.get_attribute('aria-busy') == 'false'
+            assert 'Всего просмотров: 1' in await counter.locator('summary').inner_text()
+            assert mock.reads == 2 and len(mock.posts) == 1 and len(mock.calls) == 4
+            assert await page.locator('#feedback-form button[type=submit]').is_enabled()
+            await context.close()
+        print('PASS transient 503, connection reset, invalid JSON and 10s timeout recover automatically with a single write')
+
+        for prefix, stale in [('', 'Показаны прежние данные'), ('/en', 'Showing earlier figures')]:
+            mock = Mock(mode='limited')
+            context = await context_for(browser, mock)
+            page = await context.new_page()
+            await page.goto(SITE + prefix + '/contact.html')
+            counter = page.locator('.visitor-counter')
+            summary = counter.locator('summary')
+            await page.locator('.visitor-counter[aria-busy="false"]').wait_for()
+            assert 'HTTP 429' in await summary.inner_text() and mock.reads == 1
+            await summary.click()
+            link = counter.locator('a')
+            assert await link.get_attribute('href') == ENDPOINT + '/stats'
+            assert 'noreferrer' in (await link.get_attribute('rel')).split()
+            assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            mock.mode = 'ok'
+            await counter.locator('button').click()
+            await counter.locator('.visitor-counter-panel').wait_for()
+            assert mock.reads == 2 and len(mock.posts) == 1
+            before = await counter.locator('summary').inner_text()
+            mock.mode = 'down'
+            await counter.locator('button').click()
+            assert await counter.locator('button').is_disabled()
+            await page.locator('.visitor-counter[aria-busy="false"]').wait_for()
+            assert stale in await summary.inner_text() and before in await summary.inner_text()
+            assert await counter.locator('tbody tr').count() == 7 and await counter.is_visible()
+            assert mock.reads == 4 and len(mock.posts) == 1 and len(mock.calls) == 6
+            await context.close()
+        print('PASS RU/EN direct link, manual recovery, no retry of HTTP 429, stale figures retained, no extra views')
+
+        for mode in ['down', 'malformed']:
             mock = Mock(mode=mode)
             context = await context_for(browser, mock)
             page = await context.new_page()
             errors = []
             page.on('pageerror', lambda error: errors.append(str(error)))
             await page.goto(SITE + '/contact.html')
-            await page.wait_for_timeout(10750 if mode == 'timeout' else 250)
-            assert await page.locator('.visitor-counter summary').inner_text() == 'Статистика временно недоступна.'
+            await page.locator('.visitor-counter[aria-busy="false"]').wait_for(timeout=5000)
+            assert (await page.locator('.visitor-counter summary').inner_text()).startswith('Статистика временно недоступна.')
             assert await page.locator('.visitor-counter').get_attribute('aria-busy') == 'false'
             assert not await page.locator('.visitor-counter-panel').count()
             assert await page.locator('#feedback-form button[type=submit]').is_enabled()
-            assert not errors and len(mock.calls) <= 2
+            assert not errors and mock.reads == 2 and len(mock.calls) == 3 and not mock.posts
             assert await page.evaluate('localStorage.length') == 0
             await context.close()
-        print('PASS outages, real 10-second timeouts, malformed data: explicit unavailable state, no invented figures, retries or page errors')
+        print('PASS persistent outages and malformed data stop after one read retry, no invented figures or page errors')
         await browser.close()
 
 
