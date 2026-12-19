@@ -22,6 +22,9 @@ class Mock:
         self.posts = []
         self.reads = 0
         self.daily = {}
+        self.snapshot = None
+        self.snapshot_delay = 0
+        self.copy_reads = 0
 
     def stats(self):
         from datetime import date, timedelta
@@ -41,6 +44,13 @@ class Mock:
     async def route(self, route):
         request = route.request
         url = urlsplit(request.url)
+        if request.url == SITE + '/contact-figures.json':
+            self.copy_reads += 1
+            assert request.method == 'GET' and 'referer' not in request.headers and 'cookie' not in request.headers
+            if self.snapshot_delay:
+                await asyncio.sleep(self.snapshot_delay)
+            return await route.fulfill(status=200 if self.snapshot else 404, content_type='application/json',
+                                       body=json.dumps(self.snapshot))
         if url.netloc in ['nohrikha.com', 'vansheisinn.github.io']:
             local_path = url.path.removeprefix('/nohrikha-site/') if url.netloc == 'vansheisinn.github.io' else url.path
             path = ROOT / unquote(local_path.lstrip('/') or 'index.html')
@@ -142,7 +152,7 @@ async def main():
             for file in ['index.html', 'stories.html', 'timeline.html', 'contact.html', 'psovaya-ohota.html']:
                 await page.goto(SITE + prefix + '/' + file)
                 assert not await page.locator('.visitor-counter').count()
-        assert not mock.calls and not errors
+        assert not mock.calls and not mock.copy_reads and not errors
         await context.close()
         print('PASS disabled configuration: all 10 pages, no server requests or widget')
 
@@ -162,6 +172,7 @@ async def main():
                 assert await page.locator('.visitor-counter').count() == int(file == 'contact.html')
         assert len(mock.posts) == 10 and sum(body['first'] for body in mock.posts) == 1
         assert sum(urlsplit(request.url).path == '/stats' for request in mock.calls) == 2
+        assert mock.copy_reads == 2
         assert {urlsplit(request.url).netloc for request in mock.calls} == {'nohrikha-counter.vansheisinn.workers.dev'}
         assert not errors
         await context.close()
@@ -382,6 +393,47 @@ async def main():
             assert await page.evaluate('localStorage.length') == 0
             await context.close()
         print('PASS persistent outages and malformed data stop after one read retry, no invented figures or page errors')
+
+        for prefix, stamp in [('', 'Сводка на'), ('/en', 'Snapshot as of')]:
+            mock = Mock(mode='down')
+            mock.snapshot = {'asOf': '2026-10-19T18:04:00+00:00', 'data': {**mock.stats(), 'totalViews': 73}}
+            context = await context_for(browser, mock)
+            page = await context.new_page()
+            await page.goto(SITE + prefix + '/contact.html')
+            widget = page.locator('.visitor-counter')
+            await page.locator('[data-source=snapshot]').wait_for(timeout=2000)
+            await widget.locator('summary').click()
+            await page.locator('.visitor-counter[aria-busy="false"]').wait_for(timeout=5000)
+            summary = await widget.locator('summary').inner_text()
+            assert all(t in summary for t in (stamp, '21:04', '2026', '73')), summary
+            assert 'сегодня' not in summary and 'today' not in summary
+            assert await widget.locator('tbody tr').count() == 7 and await page.evaluate('localStorage.length') == 0
+            assert mock.reads == 2 and mock.copy_reads == 1 and not mock.posts
+            # A newer copy can be read without reloading or submitting a page view.
+            mock.snapshot['asOf'] = '2026-10-19T18:21:00+00:00'
+            mock.snapshot['data']['totalViews'] = 75
+            await widget.locator('button').click()
+            await page.locator('.visitor-counter[aria-busy="false"]').wait_for(timeout=5000)
+            assert '75' in await widget.locator('summary').inner_text()
+            assert not mock.posts and mock.copy_reads == 2 and await widget.locator('tbody tr').count() == 7
+            await context.close()
+        print('PASS complete Worker outage on a fresh browser, dated RU/EN fallback and manual update')
+
+        for slow in ['live', 'copy']:
+            mock = Mock(mode='slow_stats' if slow == 'live' else 'ok')
+            mock.snapshot = {'asOf': '2026-10-19T18:04:00+00:00', 'data': mock.stats()}
+            mock.snapshot_delay = 0.5 if slow == 'copy' else 0
+            context = await context_for(browser, mock)
+            page = await context.new_page()
+            await page.goto(SITE + '/contact.html')
+            if slow == 'live':
+                await page.locator('[data-source=snapshot]').wait_for(timeout=1500)
+            await page.locator('[data-source=live]').wait_for(timeout=5000)
+            await page.wait_for_timeout(650)
+            assert await page.locator('.visitor-counter').get_attribute('data-source') == 'live'
+            assert len(mock.posts) == 1 and mock.copy_reads == mock.reads == 1
+            await context.close()
+        print('PASS live figures win both arrival orders')
         await browser.close()
 
 
